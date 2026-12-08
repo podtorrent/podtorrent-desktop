@@ -170,6 +170,23 @@ fn set_data_location(state: State<Engine>, path: Option<String>) -> Result<serde
 
 const UV: &str = if cfg!(windows) { "uv.exe" } else { "uv" };
 
+/// Make sure `p` is a usable directory. If something else sits there (a stray file, or a dangling
+/// link/junction left by an interrupted setup or a moved data folder), uv's own create_dir_all
+/// fails with "Cannot create a file when that file already exists (os error 183)". A real
+/// directory, or a link to one, is left alone.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn ensure_dir(p: &std::path::Path) -> Result<(), String> {
+    if p.is_dir() {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(p).is_ok() {
+        // Not a directory, but something is there: clear it (a junction needs remove_dir).
+        std::fs::remove_file(p).or_else(|_| std::fs::remove_dir(p))
+            .map_err(|e| format!("{} is in the way and can't be removed: {e}", p.display()))?;
+    }
+    std::fs::create_dir_all(p).map_err(|e| format!("Can't create {}: {e}", p.display()))
+}
+
 /// Bundled backend (uv + Python sources) if present, else the repo this app was built from (dev).
 fn backend_dir(app: &AppHandle) -> PathBuf {
     if let Ok(res) = app.path().resource_dir() {
@@ -217,7 +234,11 @@ fn start_engine(app: AppHandle, state: State<Engine>, mode: String, name: Option
     // Off Apple Silicon the first run downloads CUDA PyTorch (~3 GB). A cache of our own lets
     // setup_progress measure it; macOS keeps uv's shared cache so existing installs don't redownload.
     #[cfg(not(target_os = "macos"))]
-    cmd.env("UV_CACHE_DIR", data.join("uv-cache"));
+    {
+        let cache = data.join("uv-cache");
+        ensure_dir(&cache)?;
+        cmd.env("UV_CACHE_DIR", cache);
+    }
     // In a chosen folder uv's managed Python goes there too, so nothing large lands on the system
     // drive. The default location keeps uv's own, so existing installs don't rebuild their venv.
     if data != default_dir() {
